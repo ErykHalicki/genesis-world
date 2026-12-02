@@ -31,7 +31,15 @@ import genesis as gs
 import genesis.utils.geom as gu
 from genesis.engine.solvers.rigid.abd.forward_dynamics import func_vel_at_point
 from genesis.engine.solvers.rigid.abd.misc import func_add_external_wrench
-from genesis.engine.solvers.rigid.data import FacesInfo, GeomsInfo, GeomsState, LinksState, RigidInfo, VertsInfo
+from genesis.engine.solvers.rigid.data import (
+    FacesInfo,
+    GeomsInfo,
+    GeomsState,
+    LinksInfo,
+    LinksState,
+    RigidInfo,
+    VertsInfo,
+)
 from genesis.engine.states.solvers import SolverCheckpoint
 from genesis.utils import sdf
 from genesis.utils.data import DataKind, opt_in
@@ -72,6 +80,7 @@ class RodMaterial:
     segment_mass: float = 0.02
     segment_radius: float = 0.01
     contact_stiffness: float = 1.0e4
+    contact_damping_ratio: float = 1.0
 
 
 def sample_rod_vertices(
@@ -350,7 +359,7 @@ class RodSolver:
         *,
         rest_vertices=None,
         rest_state: Literal["default", "straight"] = "default",
-        is_loop: bool = False,
+        is_loop: bool | None = None,
         fixed: bool = False,
         surface: "gs.surfaces.Surface | None" = None,
         visualize: bool = True,
@@ -359,12 +368,16 @@ class RodSolver:
         """
         Add a rod through the given world vertices, shape (n_vertices, 3), or through those 'sample_rod_vertices'
         samples from the keyword arguments. The rest shape is the initial one ('default'), a straight line of the same
-        edge lengths ('straight'), or the given rest vertices. With 'visualize', the rod is drawn as a tube with the
-        given surface, whose textures wrap around the tube and repeat once per segment along it.
+        edge lengths ('straight'), or the given rest vertices. 'is_loop' closes the rod with an edge from its last
+        vertex to its first, and defaults to True for a sampled full circle (type 'circle' with no gap), False
+        otherwise. With 'visualize', the rod is drawn as a tube with the given surface, whose textures wrap around the
+        tube and repeat once per segment along it.
         """
         if self._is_built:
             gs.raise_exception("Rods must be added before the scene is built.")
         material = material or RodMaterial()
+        if is_loop is None:
+            is_loop = vertices is None and sample_kwargs.get("type") == "circle" and sample_kwargs.get("gap", 0) == 0
         verts = sample_rod_vertices(**sample_kwargs) if vertices is None else np.asarray(vertices, dtype=np.float64)
         if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) < (3 if is_loop else 2):
             gs.raise_exception(
@@ -474,9 +487,9 @@ class RodSolver:
         ).field(shape=(n_r, B), layout=qd.Layout.SOA)
 
         self.vertices_info = qd.types.struct(rod_idx=gs.qd_int).field(shape=(n_v,), layout=qd.Layout.SOA)
-        self.vertices_param = qd.types.struct(mass=f, radius=f, mu_s=f, mu_k=f, contact_stiffness=f).field(
-            shape=(n_v, B), layout=qd.Layout.SOA
-        )
+        self.vertices_param = qd.types.struct(
+            mass=f, radius=f, mu_s=f, mu_k=f, contact_stiffness=f, contact_damping_ratio=f
+        ).field(shape=(n_v, B), layout=qd.Layout.SOA)
         self.vertices = qd.types.struct(vert=vec3, vel=vec3).field(shape=(2, n_v, B), layout=qd.Layout.SOA)
         self.vertices_flags = qd.types.struct(fixed=gs.qd_int).field(shape=(n_v, B), layout=qd.Layout.SOA)
         self.vertex_constraints = qd.types.struct(
@@ -562,6 +575,7 @@ class RodSolver:
             float(m.static_friction),
             float(m.kinetic_friction),
             float(m.contact_stiffness),
+            float(m.contact_damping_ratio),
             rest,
         )
         verts = np.ascontiguousarray(entity.init_verts, dtype=gs.np_float)
@@ -625,6 +639,7 @@ class RodSolver:
         static_friction: float,
         kinetic_friction: float,
         contact_stiffness: float,
+        contact_damping_ratio: float,
         verts_rest: qd.types.ndarray(),
     ):
         for i_v, i_b in qd.ndrange(n_verts, self._B):
@@ -633,6 +648,7 @@ class RodSolver:
             self.vertices_param[v_start + i_v, i_b].mu_s = static_friction
             self.vertices_param[v_start + i_v, i_b].mu_k = kinetic_friction
             self.vertices_param[v_start + i_v, i_b].contact_stiffness = contact_stiffness
+            self.vertices_param[v_start + i_v, i_b].contact_damping_ratio = contact_damping_ratio
         is_loop = self.rods_info[i_r].is_loop
         n_edges = n_verts - 1
         if is_loop:
@@ -882,19 +898,21 @@ class RodSolver:
                     i,
                     dt,
                     rigid.dyn_state.geoms,
+                    rigid.dyn_state.links,
                     rigid.dyn_info.geoms,
+                    rigid.dyn_info.links,
                     rigid.dyn_info.verts,
                     rigid.dyn_info.faces,
                     rigid.rigid_info,
                     rigid.collider.sdf.sdf_info,
+                    rigid.rigid_config,
                     rigid.collider.collider_config,
                 )
+            self._kernel_rigid_friction(dt, rigid.dyn_state.links, rigid.dyn_info.geoms)
         self._kernel_update_edges_and_frames()
         self._kernel_velocities_after_projection(dt)
         if self._n_pairs > 0:
             self._kernel_self_friction(dt)
-        if self._is_coupled:
-            self._kernel_rigid_friction(dt, rigid.dyn_state.links, rigid.dyn_info.geoms)
         self._kernel_hard_constraints(dt)
         self._kernel_commit()
 
@@ -1132,17 +1150,26 @@ class RodSolver:
         iter_idx: int,
         dt: float,
         geoms_state: GeomsState,
+        links_state: LinksState,
         geoms_info: GeomsInfo,
+        links_info: LinksInfo,
         verts_info: VertsInfo,
         faces_info: FacesInfo,
         rigid_info: RigidInfo,
         sdf_info: SDFInfo,
+        rigid_config: qd.template(),
         collider_config: qd.template(),
     ):
         # Each segment is a capsule, and each of its contacts an inequality constraint C = signed distance - radius >= 0
         # of compliance 1 / contact_stiffness acting on its two vertices through the contact parameter t, whose
         # multiplier 'impulse' accumulates over the iterations and stays non-negative. The compliance keeps a segment
-        # pinched between two geoms closer than its diameter at a finite force, where a rigid contact has none.
+        # pinched between two geoms closer than its diameter at a finite force, where a rigid contact has none. The
+        # reaction on a movable link is the multiplier over the squared substep, an undamped spring that throws a light
+        # link such as a finger back at its approach speed, so the constraint carries the damping term of compliant
+        # constraints on the normal displacement of the segment relative to the surface of the link. Its coefficient is
+        # contact_damping_ratio times the critical damping of the contact stiffness against the effective mass of the
+        # link, the inverse of its translational inverse weight: a pinched segment cannot move away, which leaves the
+        # link alone on the spring. A fixed link takes no reaction and no damping.
         for i_e, i_b in qd.ndrange(self._n_edges, self._B):
             v_a, v_b = self._func_edge_vertices(i_e)
             w_a = self._func_inv_mass(v_a, i_b)
@@ -1152,6 +1179,12 @@ class RodSolver:
                 self.vertices_param[v_a, i_b].contact_stiffness + self.vertices_param[v_b, i_b].contact_stiffness
             )
             compliance = 1.0 / (stiffness * dt * dt)
+            damping_ratio = 0.5 * (
+                self.vertices_param[v_a, i_b].contact_damping_ratio
+                + self.vertices_param[v_b, i_b].contact_damping_ratio
+            )
+            p0_prev = self.vertices[CUR, v_a, i_b].vert
+            p1_prev = self.vertices[CUR, v_b, i_b].vert
             p0 = self.vertices[NXT, v_a, i_b].vert
             p1 = self.vertices[NXT, v_b, i_b].vert
             for i_g in range(self._n_geoms):
@@ -1180,7 +1213,18 @@ class RodSolver:
                     constraint = signed_dist - radius
                     if constraint < 0.0 or impulse > 0.0:
                         w = (1.0 - t) * (1.0 - t) * w_a + t * t * w_b
-                        d_impulse = (-constraint - compliance * impulse) / (w + compliance)
+                        point = p0 + t * (p1 - p0)
+                        i_l = geoms_info.link_idx[i_g]
+                        I_l = [i_l, i_b] if qd.static(rigid_config.batch_links_info) else i_l
+                        invweight = links_info.invweight[I_l][0]
+                        gamma = 0.0
+                        if invweight > EPS:
+                            gamma = 2.0 * damping_ratio * qd.sqrt(stiffness / invweight) / (stiffness * dt)
+                        disp = (1.0 - t) * (p0 - p0_prev) + t * (p1 - p1_prev)
+                        disp_rel = qm.dot(disp - func_vel_at_point(i_l, i_b, point, links_state) * dt, normal)
+                        d_impulse = (-constraint - compliance * impulse - gamma * disp_rel) / (
+                            (1.0 + gamma) * w + compliance
+                        )
                         d_impulse = qd.max(impulse + d_impulse, 0.0) - impulse
                         dp0 = w_a * (1.0 - t) * d_impulse * normal
                         dp1 = w_b * t * d_impulse * normal
@@ -1196,9 +1240,11 @@ class RodSolver:
 
     @qd.kernel
     def _kernel_rigid_friction(self, dt: float, links_state: LinksState, geoms_info: GeomsInfo):
-        # The multiplier of a contact is its normal impulse times the substep, so the Coulomb bound on the change of the
-        # relative tangential velocity is friction * impulse * w / substep, w being the inverse mass of the segment at
-        # the contact. The normal force and the friction impulse act back on the link of the geom.
+        # Coulomb friction acts on positions, as the contacts do: the tangential displacement of the segment relative
+        # to the surface of the link over the substep is cancelled within the static cone, friction times the normal
+        # displacement 'impulse * w', and cut down to that bound beyond it. A bound on the velocity instead leaves in
+        # place the tangential drift that pinching on a tilted face adds through the normal corrections of every
+        # substep, which creeps the segment along the face. The normal and friction multipliers act back on the link.
         for i_e, i_b in qd.ndrange(self._n_edges, self._B):
             v_a, v_b = self._func_edge_vertices(i_e)
             w_a = self._func_inv_mass(v_a, i_b)
@@ -1211,23 +1257,25 @@ class RodSolver:
                     normal = self.rigid_contacts[i_e, i_g, i_b].normal
                     point = self.rigid_contacts[i_e, i_g, i_b].point
                     i_l = geoms_info.link_idx[i_g]
-                    vel = (1.0 - t) * self.vertices[NXT, v_a, i_b].vel + t * self.vertices[NXT, v_b, i_b].vel
-                    rvel = vel - func_vel_at_point(i_l, i_b, point, links_state)
-                    rvel_tan = rvel - qm.dot(rvel, normal) * normal
-                    rvel_tan_norm = qm.length(rvel_tan)
+                    disp = (1.0 - t) * (self.vertices[NXT, v_a, i_b].vert - self.vertices[CUR, v_a, i_b].vert) + t * (
+                        self.vertices[NXT, v_b, i_b].vert - self.vertices[CUR, v_b, i_b].vert
+                    )
+                    disp_rel = disp - func_vel_at_point(i_l, i_b, point, links_state) * dt
+                    disp_tan = disp_rel - qm.dot(disp_rel, normal) * normal
+                    disp_tan_norm = qm.length(disp_tan)
                     friction_impulse = qd.Vector.zero(gs.qd_float, 3)
                     if w > 0.0:
-                        dvel_max = geoms_info.coup_friction[i_g] * impulse * w / dt
-                        dvel = -rvel_tan
-                        if rvel_tan_norm >= dvel_max:
-                            dvel = -rvel_tan / qd.max(rvel_tan_norm, EPS) * dvel_max
-                        friction_impulse = dvel / w
-                        dv_a = w_a * (1.0 - t) * friction_impulse
-                        dv_b = w_b * t * friction_impulse
+                        disp_max = geoms_info.coup_friction[i_g] * impulse * w
+                        corr = -disp_tan
+                        if disp_tan_norm >= disp_max:
+                            corr = -disp_tan / qd.max(disp_tan_norm, EPS) * disp_max
+                        friction_impulse = corr / w
+                        dp_a = w_a * (1.0 - t) * friction_impulse
+                        dp_b = w_b * t * friction_impulse
                         for k in qd.static(range(3)):
-                            qd.atomic_add(self.vertices[NXT, v_a, i_b].vel[k], dv_a[k])
-                            qd.atomic_add(self.vertices[NXT, v_b, i_b].vel[k], dv_b[k])
-                    force = -(impulse * normal / dt + friction_impulse) / dt
+                            qd.atomic_add(self.vertices[NXT, v_a, i_b].vert[k], dp_a[k])
+                            qd.atomic_add(self.vertices[NXT, v_b, i_b].vert[k], dp_b[k])
+                    force = -(impulse * normal + friction_impulse) / (dt * dt)
                     if qd.static(self._wrench_exact):
                         func_add_external_wrench(
                             i_l, i_b, point, force, qd.Vector.zero(gs.qd_float, 3), links_state, is_exact=True
