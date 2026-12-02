@@ -1175,9 +1175,6 @@ class FEMSolver(GravityMixin, TimeBasedMixin, Solver):
         # Imported here to avoid a circular dependency (see 'substep_pre_coupling')
         from genesis.engine.couplers import IPCCoupler
 
-        if isinstance(self._sim.coupler, IPCCoupler):
-            gs.raise_exception("Vertex constraints are not supported by the IPC coupler.")
-
         is_target_current = target_poss is None
         target_poss, verts_idx, envs_idx = self._sanitize_io_variables(
             target_poss, verts_idx, self.n_vertices, "verts_idx", envs_idx, (3,), batched_idx=True
@@ -1197,6 +1194,12 @@ class FEMSolver(GravityMixin, TimeBasedMixin, Solver):
                 link_init_quat = rigid_solver.get_links_quat(links_idx=link_idx, envs_idx=links_envs_idx)[..., 0, :]
             link_init_pos = broadcast_tensor(link_init_pos, gs.tc_float, (len(envs_idx), 3)).contiguous()
             link_init_quat = broadcast_tensor(link_init_quat, gs.tc_float, (len(envs_idx), 4)).contiguous()
+
+        # The IPC coupler simulates the FEM entities itself and holds their constraints as soft position constraints
+        if isinstance(self._sim.coupler, IPCCoupler):
+            self._sim.coupler.set_fem_vertex_constraints(verts_idx, envs_idx, target_poss, link_idx, link_init_pos,
+                                                         link_init_quat)
+            return
 
         # Checked before any environment is written, so that the vertices are constrained in every selected environment
         # or in none. A vertex given several times takes a single slot, the earlier occurrences being -1 when targets are
@@ -1240,9 +1243,14 @@ class FEMSolver(GravityMixin, TimeBasedMixin, Solver):
     @mutates
     def remove_vertex_constraints(self, verts_idx=None, envs_idx=None):
         """Remove the constraints of some vertices (see 'set_vertex_constraints'), of all of them if None."""
+        from genesis.engine.couplers import IPCCoupler
+
         _, verts_idx, envs_idx = self._sanitize_io_variables(
             None, verts_idx, self.n_vertices, "verts_idx", envs_idx, batched_idx=True, skip_allocation=True
         )
+        if isinstance(self._sim.coupler, IPCCoupler):
+            self._sim.coupler.remove_fem_vertex_constraints(verts_idx, envs_idx)
+            return
         kernel_remove_vertex_constraints(verts_idx, envs_idx, self.vertex_constraints)
 
     def get_vertices_constraint(self, envs_idx: IndexType | None = None) -> "FEMVerticesConstraint":

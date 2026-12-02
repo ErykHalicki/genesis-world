@@ -35,6 +35,9 @@ class Cloth(Base):
     bending_stiffness : float, optional
         Bending resistance coefficient. If None, no bending resistance.
         Default is None.
+    shear_stiffness : float, optional
+        In-plane shear stiffness (N/m). If None, libuipc derives it from E and nu without the thickness factor
+        it applies to stretch, which makes thin cloth shear-locked. Default is None.
     model : str, optional
         FEM material model (not used for cloth, kept for compatibility).
         Default is "stable_neohookean".
@@ -66,4 +69,5 @@ class Cloth(Base):
     rho: PositiveFloat = 200.0
     thickness: PositiveFloat = 0.001
     bending_stiffness: NonNegativeFloat | None = None
+    shear_stiffness: NonNegativeFloat | None = None
     model: Literal["linear", "stable_neohookean", "linear_corotated"] = "stable_neohookean"

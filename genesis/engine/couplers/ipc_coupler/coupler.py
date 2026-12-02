@@ -54,6 +54,7 @@ if TYPE_CHECKING or UIPC_AVAILABLE:
         ElasticModuli,
         ElasticModuli2D,
         ExternalArticulationConstraint,
+        SoftPositionConstraint,
         SoftTransformConstraint,
         StableNeoHookean,
         StrainLimitingBaraffWitkinShell,
@@ -100,6 +101,27 @@ def _animate_rigid_link(coupler_ref, link, env_idx, info):
     assert is_constrained_attr and aim_transform_attr
     uipc.view(is_constrained_attr)[0] = 1
     uipc.view(aim_transform_attr)[:] = coupler._abd_transforms_by_link[link][env_idx]
+
+
+def _animate_fem_vertices(coupler_ref, entity, env_idx, info):
+    """Animator callback holding the constrained vertices of an FEM entity at their targets (see
+    'IPCCoupler.set_fem_vertex_constraints')."""
+    coupler = coupler_ref()
+    if coupler is None:
+        gs.raise_exception("IPCCoupler was garbage collected while animator callback is still active.")
+
+    geom_slots = info.geo_slots()
+    if not geom_slots:
+        return
+    geom = geom_slots[0].geometry()
+    is_constrained = uipc.view(geom.vertices().find(uipc.builtin.is_constrained)).reshape(-1)
+    aim_position = uipc.view(geom.vertices().find(uipc.builtin.aim_position)).reshape(-1, 3)
+    is_constrained[:] = 0
+    targets = coupler._fem_vertex_targets(entity, env_idx)
+    if targets is not None:
+        verts_idx, poss = targets
+        is_constrained[verts_idx] = 1
+        aim_position[verts_idx] = poss
 
 
 @qd.kernel
@@ -185,6 +207,7 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
         self._ipc_abd: AffineBodyConstitution | None = None
         self._ipc_stk: StableNeoHookean | None = None
         self._ipc_stc: SoftTransformConstraint | None = None
+        self._ipc_spc: SoftPositionConstraint | None = None
         self._ipc_nks: StrainLimitingBaraffWitkinShell | None = None
         self._ipc_dsb: DiscreteShellBending | None = None
         self._ipc_eac: ExternalArticulationConstraint | None = None
@@ -212,6 +235,11 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
         self._abd_transforms_by_link: dict["RigidLink", list[np.ndarray]] = {}
         self._coupling_data: IPCCouplingData | None = None
 
+        # ==== FEM Vertex Constraints ====
+        # Per environment, the global index of each constrained FEM vertex, mapped to the rigid link it follows (-1 for
+        # none) and its target, in the frame of that link or in the world
+        self._fem_vertex_constraints: list[dict[int, tuple[int, np.ndarray]]] = []
+
         # ==== GUI ====
         self._ipc_gui: SceneGUI | None = None  # polyscope viewer, only when _show_ipc_gui=True
 
@@ -228,6 +256,7 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
         """Build IPC system"""
         super().build(n_envs)
         self.ipc_coupler_state = IPCCouplerState(sizes=dict(envs=self.n_envs_))
+        self._fem_vertex_constraints = [{} for _ in range(self.n_envs_)]
         self.build_errno(self.n_envs_)
         self.register_errors(self.ipc_coupler_state.errno, {})
         # IPC coupler builds a single IPC scene shared across all envs, so it requires
@@ -450,10 +479,19 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
                         self._ipc_constitution_tabular.insert(self._ipc_nks)
 
                     # Apply shell material for cloth
-                    moduli = ElasticModuli2D.youngs_poisson(entity.material.E, entity.material.nu)
-                    self._ipc_nks.apply_to(
-                        mesh, moduli=moduli, mass_density=entity.material.rho, thickness=entity.material.thickness
-                    )
+                    mat = entity.material
+                    moduli = ElasticModuli2D.youngs_poisson(mat.E, mat.nu)
+                    if mat.shear_stiffness is None:
+                        self._ipc_nks.apply_to(mesh, moduli=moduli, mass_density=mat.rho, thickness=mat.thickness)
+                    else:
+                        shear = ElasticModuli2D.youngs_poisson(2.0 * (1.0 + mat.nu) * mat.shear_stiffness, mat.nu)
+                        self._ipc_nks.apply_to(
+                            mesh,
+                            stretch_moduli=moduli,
+                            shear_moduli=shear,
+                            mass_density=mat.rho,
+                            thickness=mat.thickness,
+                        )
 
                     # Apply bending stiffness if specified
                     if entity.material.bending_stiffness is not None:
@@ -471,6 +509,12 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
                     moduli = ElasticModuli.youngs_poisson(entity.material.E, entity.material.nu)
                     self._ipc_stk.apply_to(mesh, moduli, mass_density=entity.material.rho)
 
+                # ---- Apply the soft position constraint holding constrained vertices ----
+                if self._ipc_spc is None:
+                    self._ipc_spc = SoftPositionConstraint()
+                    self._ipc_constitution_tabular.insert(self._ipc_spc)
+                self._ipc_spc.apply_to(mesh, self.options.vertex_constraint_strength)
+
                 # ---- Apply subscene and metadata ----
                 meta_attrs = mesh.meta()
                 meta_attrs.create("solver_type", solver_type)
@@ -479,6 +523,7 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
 
                 # ---- Create IPC object and geometry slot ----
                 fem_obj.geometries().create(mesh)
+                self._ipc_animator.insert(fem_obj, partial(_animate_fem_vertices, weakref.ref(self), entity, env_idx))
 
     def _add_rigid_geoms_to_ipc(self, links_pos: np.ndarray, links_quat: np.ndarray) -> None:
         """Add rigid geoms to the IPC scene as ABD objects, merging geoms by link.
@@ -947,8 +992,57 @@ class IPCCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, RBC)
         assert envs_idx is None
 
         gs.logger.debug("Resetting IPC coupler state")
+        for constraints in self._fem_vertex_constraints:
+            constraints.clear()
         self._ipc_world.recover(0)
         self._ipc_world.retrieve()
+
+    def set_fem_vertex_constraints(self, verts_idx, envs_idx, target_poss, link_idx, link_pos, link_quat):
+        """Hold FEM vertices at world targets, or at their offsets to a rigid link, with soft position constraints.
+
+        The arguments are those 'FEMSolver.set_vertex_constraints' sanitized: global vertex indices of shape (B, N),
+        -1 for skipped entries, environment indices of shape (B,), targets of shape (B, N, 3), and the pose of the link
+        at the time of the call, of shapes (B, 3) and (B, 4). The constraints only pull on the vertices, the link feeling
+        no reaction.
+        """
+        verts_idx, envs_idx = tensor_to_array(verts_idx), tensor_to_array(envs_idx)
+        target_poss = tensor_to_array(target_poss).astype(np.float64)
+        if link_idx >= 0:
+            R = gu.quat_to_R(tensor_to_array(link_quat).astype(np.float64))
+            target_poss = np.einsum("bji,bnj->bni", R, target_poss - tensor_to_array(link_pos)[:, None])
+        for b, env_idx in enumerate(envs_idx):
+            constraints = self._fem_vertex_constraints[int(env_idx)]
+            for i_v, pos in zip(verts_idx[b], target_poss[b]):
+                if i_v >= 0:
+                    constraints[int(i_v)] = (int(link_idx), pos)
+
+    def remove_fem_vertex_constraints(self, verts_idx, envs_idx):
+        """Release FEM vertices held by 'set_fem_vertex_constraints'."""
+        verts_idx, envs_idx = tensor_to_array(verts_idx), tensor_to_array(envs_idx)
+        for b, env_idx in enumerate(envs_idx):
+            constraints = self._fem_vertex_constraints[int(env_idx)]
+            for i_v in verts_idx[b]:
+                constraints.pop(int(i_v), None)
+
+    def _fem_vertex_targets(self, entity, env_idx):
+        constraints = self._fem_vertex_constraints[env_idx]
+        if not constraints:
+            return None
+        verts_idx = np.fromiter(constraints.keys(), dtype=np.int64)
+        is_entity = (verts_idx >= entity.v_start) & (verts_idx < entity.v_start + entity.n_vertices)
+        if not is_entity.any():
+            return None
+        verts_idx = verts_idx[is_entity]
+        links_idx = np.array([constraints[i_v][0] for i_v in verts_idx])
+        poss = np.stack([constraints[i_v][1] for i_v in verts_idx])
+        for link_idx in np.unique(links_idx[links_idx >= 0]):
+            envs = env_idx if self.n_envs > 0 else None
+            link_pos = tensor_to_array(self.rigid_solver.get_links_pos(links_idx=int(link_idx), envs_idx=envs))
+            link_quat = tensor_to_array(self.rigid_solver.get_links_quat(links_idx=int(link_idx), envs_idx=envs))
+            R = gu.quat_to_R(link_quat.reshape(4).astype(np.float64))
+            is_link = links_idx == link_idx
+            poss[is_link] = poss[is_link] @ R.T + link_pos.reshape(3)
+        return verts_idx - entity.v_start, poss
 
     @property
     def is_active(self) -> bool:

@@ -294,6 +294,9 @@ class IPCCouplerOptions(BaseCouplerOptions):
         Rotation strength for IPC soft transform constraint coupling.
         Higher values create stiffer orientation coupling between Genesis rigid bodies and IPC ABD objects.
         Defaults to 100.0.
+    vertex_constraint_strength : float, optional
+        Strength rate of the soft position constraints that hold FEM vertices at their targets (see
+        'FEMEntity.set_vertex_constraints'), relative to the inertia of the vertices. Defaults to 100.0.
     enable_rigid_ground_contact : bool, optional
         Whether to enable ground contact in IPC system. When False, objects in IPC will not collide
         with the ground plane. Defaults to True.
@@ -355,6 +358,7 @@ class IPCCouplerOptions(BaseCouplerOptions):
     # Genesis coupling options
     constraint_strength_translation: PositiveFloat = 100.0
     constraint_strength_rotation: PositiveFloat = 100.0
+    vertex_constraint_strength: PositiveFloat = 100.0
     enable_rigid_ground_contact: StrictBool = True
     enable_rigid_rigid_contact: StrictBool = True
     two_way_coupling: StrictBool = True
