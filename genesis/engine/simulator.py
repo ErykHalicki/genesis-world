@@ -41,6 +41,7 @@ from .solvers.base_solver import (
     kernel_set_time,
     merge_errno,
 )
+from .solvers.rod_solver import RodSolver
 from .state_change import StateChange, Subscriber, untracked_launches
 from .states.solvers import SimState, SimulatorCheckpoint, SolverCheckpoint
 
@@ -159,6 +160,9 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                 "LegacyCouplerOptions, or IPCCouplerOptions."
             )
 
+        # Discrete elastic rods, stepped around the coupler of every substep (see 'substep')
+        self.rod_solver = RodSolver(self)
+
         # entities
         self._entities: list["Entity"] = gs.List()
 
@@ -275,6 +279,9 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         # The systems are listed as they are built, so that a scene whose build fails frees those built (see 'destroy')
         self._active_systems.append(self._coupler)
         self._coupler.build(n_envs)
+        self.rod_solver.build()
+        if self.rod_solver.is_active:
+            self._rigid_only = False
         # The errors and the checkpoints of every system are handled at each step without further checks
         for system in self._active_systems:
             if not isinstance(system, ErrnoMixin):
@@ -373,6 +380,9 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         for system in self._active_systems:
             if system.is_checkpointable:
                 system.set_state(state.solvers[type(system).__name__], envs_idx)
+        if type(self.rod_solver).__name__ in state.solvers:
+            self.rod_solver.set_state(state.solvers[type(self.rod_solver).__name__], envs_idx)
+            self.rod_solver.update_render()
         if envs_idx is None:
             self._steps.zero_()
         else:
@@ -519,6 +529,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                 # A step the graph does not record overwrites the state the last recorded operation returned
                 self._rollout_graph.mark_state_changed()
                 self._step()
+            self.rod_solver.update_render()
 
         # The flags of the step are merged once, as it is over, which leaves the checks and the mask of the flagged envs
         # mere reads of them (see 'Solver.update_errno')
@@ -591,8 +602,10 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         kernel_set_time(i_substep, self._steps, self.sim_state, self._substeps, self._substep_dt)
         self._coupler.preprocess()
         self.substep_pre_coupling()
+        self.rod_solver.substep_pre_coupling()
         self._coupler.couple()
         self.substep_post_coupling()
+        self.rod_solver.substep_post_coupling()
         # The soft parts of the hybrid entities follow their rigid links once the soft particles left the grid
         if self._rigid_mpm_hybrid is not None:
             self._rigid_mpm_hybrid.update_soft_parts()
@@ -621,6 +634,8 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         solvers_state = {
             type(system).__name__: system.get_state() for system in self._active_systems if system.is_checkpointable
         }
+        if self.rod_solver.is_built:
+            solvers_state[type(self.rod_solver).__name__] = self.rod_solver.get_state()
         return SimState(self.scene, self.cur_step_global, solvers_state)
 
     def get_entity(self, name: str | None = None, *, uid: str | None = None) -> "Entity":
