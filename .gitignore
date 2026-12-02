@@ -162,6 +162,5 @@ outputs/
 /benchmarks/
 
 examples/rod/*.npy
-!examples/rod/log_*_ref.npy
 examples/rod/*.png
 examples/rod/video/
