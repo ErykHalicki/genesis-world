@@ -912,6 +912,9 @@ class RasterizerContext(BuildableMixin):
             # Update current time right away
             self._t = self.scene.sim.cur_step_global
 
+            # The tubes of the rods are rebuilt on the host, so only for the frames that are drawn
+            self.scene.sim.rod_solver.update_render()
+
             # Force updating rendering-only quantities that are not updated automatically during simulation
             self.visualizer.update_cameras(force_render)
 
