@@ -160,3 +160,8 @@ outputs/
 
 # Local benchmark archive (not versioned)
 /benchmarks/
+
+examples/rod/*.npy
+!examples/rod/log_*_ref.npy
+examples/rod/*.png
+examples/rod/video/
