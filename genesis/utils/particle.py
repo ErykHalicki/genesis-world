@@ -441,17 +441,23 @@ def particles_to_mesh(positions, radius, backend):
     elif "splashsurf" in backend:
         # FIXME: genesis-world#2173 - The memory of the process grows from one reconstruction to the next. See also
         # genesis-world#1531 (comment 3220880318) on the copies the getters of the mesh make.
-        mesh_with_data, _ = pysplashsurf.reconstruction_pipeline(
-            positions,
-            particle_radius=radius * args_dict.get("rscale", 1.0),
-            smoothing_length=2.0,
-            cube_size=0.8,
-            iso_surface_threshold=0.6,
-            mesh_smoothing_weights=True,
-            mesh_smoothing_iters=int(args_dict.get("smooth", 25)),
-            mesh_cleanup=True,
-            multi_threading=True,
-        )
+        try:
+            mesh_with_data, _ = pysplashsurf.reconstruction_pipeline(
+                positions,
+                particle_radius=radius * args_dict.get("rscale", 1.0),
+                smoothing_length=2.0,
+                cube_size=0.8,
+                iso_surface_threshold=0.6,
+                mesh_smoothing_weights=True,
+                mesh_smoothing_iters=int(args_dict.get("smooth", 25)),
+                mesh_cleanup=True,
+                multi_threading=True,
+            )
+        except RuntimeError as e:
+            # FIXME: splashsurf's marching cubes occasionally fails with "Missing iso surface vertex". The level-set
+            # reconstruction of that one frame looks slightly blobbier.
+            gs.logger.debug(f"[splashsurf]: {e}. Falling back to level-set reconstruction.")
+            return particles_to_mesh(positions, radius, "levelset")
         mesh = trimesh.Trimesh(mesh_with_data.mesh.vertices, mesh_with_data.mesh.triangles, process=False)
         gs.logger.debug(f"[splashsurf]: reconstruct vertices: {mesh.vertices.shape}, {mesh.faces.shape}")
         return mesh

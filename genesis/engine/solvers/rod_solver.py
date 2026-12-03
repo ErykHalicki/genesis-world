@@ -7,8 +7,10 @@ inextensibility and self-collision, and Coulomb friction between rod segments. R
 that couple as capsules, through compliant position-level contacts (extended position-based dynamics, XPBD) whose
 stiffness is the radial stiffness of the rod cross-section. The distance of a segment to a geom is exact at any radius:
 the closest point over the triangles of the collision mesh outside the geom, the signed distance field (SDF) inside it,
-and closed forms for planes and spheres. The normal force bounds a Coulomb friction, and both act back on the links of
-the geoms, so that a gripper holds a rod by pinching it. Vertices can also be welded to a link.
+and closed forms for planes, spheres and capsules. The normal force bounds a Coulomb friction, and both act back on the links of
+the geoms, so that a gripper holds a rod by pinching it. Vertices can also be welded to a link. A material's
+'max_speed' (0 for none) caps the vertex speed taken from a projected substep, so a segment squeezed between geoms is not
+ejected by the position correction.
 
 Each rod is drawn as a tube around its centerline (DLO-Lab's mesh) by a visual-only kinematic entity whose dynamic
 vertices the solver rewrites after every step and reset, so that every renderer and camera of the scene shows it. The
@@ -81,6 +83,7 @@ class RodMaterial:
     segment_radius: float = 0.01
     contact_stiffness: float = 1.0e4
     contact_damping_ratio: float = 1.0
+    max_speed: float = 0.0
 
 
 def sample_rod_vertices(
@@ -488,7 +491,7 @@ class RodSolver:
 
         self.vertices_info = qd.types.struct(rod_idx=gs.qd_int).field(shape=(n_v,), layout=qd.Layout.SOA)
         self.vertices_param = qd.types.struct(
-            mass=f, radius=f, mu_s=f, mu_k=f, contact_stiffness=f, contact_damping_ratio=f
+            mass=f, radius=f, mu_s=f, mu_k=f, contact_stiffness=f, contact_damping_ratio=f, max_speed=f
         ).field(shape=(n_v, B), layout=qd.Layout.SOA)
         self.vertices = qd.types.struct(vert=vec3, vel=vec3).field(shape=(2, n_v, B), layout=qd.Layout.SOA)
         self.vertices_flags = qd.types.struct(fixed=gs.qd_int).field(shape=(n_v, B), layout=qd.Layout.SOA)
@@ -576,6 +579,7 @@ class RodSolver:
             float(m.kinetic_friction),
             float(m.contact_stiffness),
             float(m.contact_damping_ratio),
+            float(m.max_speed),
             rest,
         )
         verts = np.ascontiguousarray(entity.init_verts, dtype=gs.np_float)
@@ -640,6 +644,7 @@ class RodSolver:
         kinetic_friction: float,
         contact_stiffness: float,
         contact_damping_ratio: float,
+        max_speed: float,
         verts_rest: qd.types.ndarray(),
     ):
         for i_v, i_b in qd.ndrange(n_verts, self._B):
@@ -649,6 +654,7 @@ class RodSolver:
             self.vertices_param[v_start + i_v, i_b].mu_k = kinetic_friction
             self.vertices_param[v_start + i_v, i_b].contact_stiffness = contact_stiffness
             self.vertices_param[v_start + i_v, i_b].contact_damping_ratio = contact_damping_ratio
+            self.vertices_param[v_start + i_v, i_b].max_speed = max_speed
         is_loop = self.rods_info[i_r].is_loop
         n_edges = n_verts - 1
         if is_loop:
@@ -1083,7 +1089,8 @@ class RodSolver:
     ):
         """Signed distance of the segment (p0, p1) to a rigid geom, the segment parameter there and the contact normal.
 
-        Planes and spheres take the closed form of their SDF at the closest point of the segment. Other geoms take the
+        Planes and spheres take the closed form of their SDF at the closest point of the segment, capsules the distance
+        between the segment and their axis. Other geoms take the
         closest point over the triangles of their collision mesh, exact at any distance, and the SDF at the endpoints and
         at that point when one of them is inside the geom, where the SDF grid is always valid.
         """
@@ -1102,14 +1109,27 @@ class RodSolver:
             signed_dist = sd1
             t_best = 1.0
         is_closed_form = geom_type == gs.GEOM_TYPE.PLANE or geom_type == gs.GEOM_TYPE.SPHERE
+        is_capsule = geom_type == gs.GEOM_TYPE.CAPSULE
         t_mesh = t_center
         dist_mesh = 0.0
         q_mesh = p0
+        normal_capsule = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
         if is_closed_form:
             sd_c = sdf.sdf_func_world(i_g, i_b, p0 + t_center * seg, geoms_state, geoms_info, sdf_info)
             if sd_c < signed_dist:
                 signed_dist = sd_c
                 t_best = t_center
+        elif is_capsule:
+            half_axis = gu.qd_transform_by_quat_fast(
+                qd.Vector([0.0, 0.0, 0.5 * geoms_info.data[i_g][1]], dt=gs.qd_float), g_quat
+            )
+            t_c, u_c = func_closest_points_segments(p0, p1, g_pos - half_axis, g_pos + half_axis)
+            d_c = p0 + t_c * seg - (g_pos + (2.0 * u_c - 1.0) * half_axis)
+            n_c = d_c.norm()
+            signed_dist = n_c - geoms_info.data[i_g][0]
+            t_best = t_c
+            if n_c > EPS:
+                normal_capsule = d_c / n_c
         else:
             dist_mesh = gs.qd_float(1.0e10)
             for i_f in range(geoms_info.face_start[i_g], geoms_info.face_end[i_g]):
@@ -1129,7 +1149,9 @@ class RodSolver:
                 signed_dist = sd_m
                 t_best = t_mesh
         normal = qd.Vector([0.0, 0.0, 1.0], dt=gs.qd_float)
-        if not is_closed_form and signed_dist >= 0.0:
+        if is_capsule:
+            normal = normal_capsule
+        elif not is_closed_form and signed_dist >= 0.0:
             signed_dist = dist_mesh
             t_best = t_mesh
             if dist_mesh > EPS:
@@ -1396,9 +1418,12 @@ class RodSolver:
     def _kernel_velocities_after_projection(self, dt: float):
         for i_v, i_b in qd.ndrange(self._n_vertices, self._B):
             if not self._func_is_driven(i_v, i_b):
-                self.vertices[NXT, i_v, i_b].vel = (
-                    self.vertices[NXT, i_v, i_b].vert - self.vertices[CUR, i_v, i_b].vert
-                ) / dt
+                vel = (self.vertices[NXT, i_v, i_b].vert - self.vertices[CUR, i_v, i_b].vert) / dt
+                v_max = self.vertices_param[i_v, i_b].max_speed
+                speed = vel.norm()
+                if v_max > 0.0 and speed > v_max:
+                    vel = vel * (v_max / speed)
+                self.vertices[NXT, i_v, i_b].vel = vel
 
     @qd.kernel
     def _kernel_self_friction(self, dt: float):
